@@ -1,14 +1,17 @@
 #!/bin/bash
-# Signs, notarizes and staples Consulo.app from an unsigned tar.gz, and packs it into dmg.
-# Produces <out-dir>/<name> (signed, notarized, stapled dmg). Input tar.gz is not changed.
+# Signs, notarizes and staples Consulo.app from an unsigned tar.gz, packs it into tar.gz and dmg.
+# Produces <out-dir>/<tar-file-name> (signed, stapled app, same layout as input) and
+# <out-dir>/<dmg-file-name> (signed, notarized, stapled dmg). Input tar.gz is not changed.
 #
-# usage: sign-mac.sh <input.tar.gz> <out-dir> <dmg-file-name>
+# usage: sign-mac.sh <input.tar.gz> <out-dir> <dmg-file-name> <tar-file-name>
 #
 # env:
 #   MAC_SIGN_IDENTITY  - "Developer ID Application: ... (TEAMID)"
 #   NOTARY_KEY_PATH    - path to App Store Connect API key (.p8)
 #   NOTARY_KEY_ID      - API key id
 #   NOTARY_ISSUER      - API key issuer id
+#   NOTARY_RETRIES     - attempts for notary service calls, default 3
+#   NOTARY_RETRY_DELAY - seconds between attempts, default 300
 set -euo pipefail
 
 : "${MAC_SIGN_IDENTITY:?}" "${NOTARY_KEY_PATH:?}" "${NOTARY_KEY_ID:?}" "${NOTARY_ISSUER:?}"
@@ -16,6 +19,7 @@ set -euo pipefail
 INPUT=$1
 OUT_DIR=$2
 DMG_NAME=$3
+TAR_NAME=$4
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 ENTITLEMENTS="$SCRIPT_DIR/entitlements.plist"
@@ -128,25 +132,80 @@ sign --entitlements "$ENTITLEMENTS" "$APP"
 
 codesign --verify --deep --strict --verbose=2 "$APP"
 
+# Apple notary service sometimes fails (network, 5xx, very long queue) - retry few times
+RETRIES=${NOTARY_RETRIES:-3}
+RETRY_DELAY=${NOTARY_RETRY_DELAY:-300}
+
+retry() {
+  local attempt=1
+  until "$@"; do
+    if [ "$attempt" -ge "$RETRIES" ]; then
+      echo "Failed after $attempt attempts: $*" >&2
+      return 1
+    fi
+    echo "Attempt $attempt failed, retry in ${RETRY_DELAY}s: $*" >&2
+    sleep "$RETRY_DELAY"
+    attempt=$((attempt + 1))
+  done
+}
+
+notary() {
+  xcrun notarytool "$@" --key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER"
+}
+
+# prints submission id
+submit() {
+  local out
+  out=$(notary submit "$1" --output-format json) || return 1
+  plutil -extract id raw -o - - <<< "$out"
+}
+
+status_of() {
+  local out
+  out=$(notary info "$1" --output-format json) || return 1
+  plutil -extract status raw -o - - <<< "$out"
+}
+
+# prints final status, fails if submission is still in progress
+finished() {
+  local status
+  notary wait "$1" --timeout 20m > /dev/null 2>&1 || true
+  status=$(status_of "$1") || return 1
+  case "$status" in
+    Accepted|Invalid|Rejected) echo "$status" ;;
+    *) echo "Notarization $1: $status" >&2; return 1 ;;
+  esac
+}
+
 notarize() {
-  local file=$1 result id status
-  result=$(xcrun notarytool submit "$file" \
-    --key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" \
-    --wait --output-format json)
-  id=$(plutil -extract id raw -o - - <<< "$result")
-  status=$(plutil -extract status raw -o - - <<< "$result")
+  local file=$1 id status
+  # each submission counts to daily notary limit - so retry upload only if it failed,
+  # and then wait for same submission
+  id=$(retry submit "$file")
+  echo "Notarization $id: submitted"
+  status=$(retry finished "$id")
   echo "Notarization $id: $status"
   if [ "$status" != "Accepted" ]; then
-    xcrun notarytool log "$id" --key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" >&2
+    # rejected - retry will not help
+    notary log "$id" >&2 || true
     exit 1
   fi
+}
+
+# ticket can be not available right after Accepted
+staple() {
+  RETRY_DELAY=60 retry xcrun stapler staple "$1"
 }
 
 # app is stapled too - so it passes Gatekeeper offline after copying from dmg
 echo "== notarize app"
 ditto -c -k --keepParent "$APP" "$WORK/app.zip"
 notarize "$WORK/app.zip"
-xcrun stapler staple "$APP"
+staple "$APP"
+
+# no xattrs - recent macOS adds com.apple.provenance, signature does not need them
+echo "== tar"
+(cd "$(dirname "$APP")" && COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -czf "$OUT_DIR/$TAR_NAME" "$(basename "$APP")")
 
 echo "== dmg"
 DMG_ROOT="$WORK/dmg"
@@ -156,9 +215,9 @@ ln -s /Applications "$DMG_ROOT/Applications"
 hdiutil create -volname "Consulo" -srcfolder "$DMG_ROOT" -format UDZO -ov "$OUT_DIR/$DMG_NAME"
 codesign --force --timestamp --sign "$MAC_SIGN_IDENTITY" "$OUT_DIR/$DMG_NAME"
 notarize "$OUT_DIR/$DMG_NAME"
-xcrun stapler staple "$OUT_DIR/$DMG_NAME"
+staple "$OUT_DIR/$DMG_NAME"
 
 spctl -a -vvv -t exec "$APP"
 spctl -a -vvv -t open --context context:primary-signature "$OUT_DIR/$DMG_NAME"
 
-echo "Done: $OUT_DIR/$DMG_NAME"
+echo "Done: $OUT_DIR/$TAR_NAME, $OUT_DIR/$DMG_NAME"

@@ -1,8 +1,11 @@
 name: Sign macOS
 
-# CONSULO-BUILD.txt contains build number, each change of it - signs that build
-# "SNAPSHOT" - signs latest release with mac archives, but never uploads to hub (dmg only in workflow artifacts)
-# manual run - signs build from CONSULO-BUILD.txt again
+# CONSULO-BUILD.txt is written by hub when a platform deploy session waits for signing: "<build> <session uuid>"
+#   unsigned app is downloaded from that session, signed tar.gz and dmg are uploaded back, failure is reported to it
+# "<build>" without session - test run: signs that build from its github release, never uploads
+# "SNAPSHOT" - test run: signs latest release with mac archives, never uploads
+# test runs keep results only in workflow artifacts
+# manual run - signs from CONSULO-BUILD.txt again
 on:
   push:
     branches: [ master ]
@@ -12,7 +15,8 @@ on:
 jobs:
   mac:
     runs-on: macos-latest
-    timeout-minutes: 90
+    # notarization with retries can take long time
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -21,7 +25,9 @@ jobs:
       VARIANT: ${{ matrix.variant }}
       # hub cuts last extension for id: consulo.dist.macA64.dmg.dmg -> consulo.dist.macA64.dmg
       DMG_FILE: consulo.dist.${{ matrix.variant }}.dmg.dmg
-      HUB_DEPLOY_URL: ${{ vars.HUB_DEPLOY_URL || 'https://api.consulo.io/repository/platformDeploy' }}
+      # signed app, replaces unsigned consulo.dist.<variant>.raw of session
+      TAR_FILE: consulo.dist.${{ matrix.variant }}.tar.gz
+      HUB_SESSION_URL: ${{ vars.HUB_SESSION_URL || 'https://api.consulo.io/repository/platform/deploy/session' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -29,7 +35,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VALUE=$(tr -d '[:space:]' < CONSULO-BUILD.txt)
+          read -r VALUE SESSION_VALUE _ < CONSULO-BUILD.txt || true
+          SESSION=${SESSION_VALUE:-}
           SNAPSHOT=false
           if [ "$VALUE" = SNAPSHOT ]; then
             SNAPSHOT=true
@@ -45,9 +52,14 @@ jobs:
             echo "::error::Bad value in CONSULO-BUILD.txt: '$VALUE' (build '$BUILD'), expected build number or SNAPSHOT"
             exit 1
           fi
-          echo "Build: $BUILD, snapshot: $SNAPSHOT"
+          if [ -n "$SESSION" ] && ! [[ "$SESSION" =~ ^[0-9a-f-]{36}$ ]]; then
+            echo "::error::Bad session in CONSULO-BUILD.txt: '$SESSION'"
+            exit 1
+          fi
+          echo "Build: $BUILD, snapshot: $SNAPSHOT, session: ${SESSION:-none}"
           echo "BUILD=$BUILD" >> "$GITHUB_ENV"
           echo "SNAPSHOT=$SNAPSHOT" >> "$GITHUB_ENV"
+          echo "SESSION=$SESSION" >> "$GITHUB_ENV"
 
       - name: Import signing certificate
         env:
@@ -85,7 +97,16 @@ jobs:
           echo "NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
 
       - name: Download unsigned build
-        run: curl -fL --retry 3 -o "$RUNNER_TEMP/unsigned.tar.gz" "https://github.com/consulo/consulo/releases/download/consulo%23$BUILD/consulo.dist.${VARIANT}_$BUILD.tar.gz"
+        env:
+          HUB_DEPLOY_USER: ${{ secrets.HUB_DEPLOY_USER }}
+          HUB_DEPLOY_PASSWORD: ${{ secrets.HUB_DEPLOY_PASSWORD }}
+        run: |
+          if [ -n "$SESSION" ]; then
+            curl -fsSL --retry 3 --max-time 1800 -u "$HUB_DEPLOY_USER:$HUB_DEPLOY_PASSWORD" -o "$RUNNER_TEMP/unsigned.tar.gz" \
+              "$HUB_SESSION_URL/signDownload?uuid=$SESSION&id=consulo.dist.$VARIANT.raw"
+          else
+            curl -fL --retry 3 -o "$RUNNER_TEMP/unsigned.tar.gz" "https://github.com/consulo/consulo/releases/download/consulo%23$BUILD/consulo.dist.${VARIANT}_$BUILD.tar.gz"
+          fi
 
       # TEMP: codesign treats any file directly in Contents/ as nested code ("code object is not signed at all").
       # Launcher reads Contents/consulo.properties and Contents/consulo.vmoptions - move them to Resources/
@@ -113,33 +134,41 @@ jobs:
           MAC_SIGN_IDENTITY: ${{ secrets.MAC_SIGN_IDENTITY }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
-        run: ./macos/sign-mac.sh "$RUNNER_TEMP/unsigned.tar.gz" out "$DMG_FILE"
+        run: ./macos/sign-mac.sh "$RUNNER_TEMP/unsigned.tar.gz" out "$DMG_FILE" "$TAR_FILE"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: consulo.dist.${{ matrix.variant }}.dmg_${{ env.BUILD }}
+          name: consulo.dist.${{ matrix.variant }}_${{ env.BUILD }}
           path: out/*
           retention-days: 7
 
-      # new id for existing build - hub puts it in same channels as consulo.dist.<variant> of this build
-      # and attaches to existing github release consulo#BUILD
-      - name: Deploy to hub
-        # deploy only when hub supports dmg ids, and never for snapshot
-        if: vars.HUB_DEPLOY_ENABLED == 'true' && env.SNAPSHOT != 'true'
+      # hub publishes the whole build when every signed file of the session arrived
+      - name: Upload to hub session
+        if: env.SESSION != ''
         env:
           HUB_DEPLOY_USER: ${{ secrets.HUB_DEPLOY_USER }}
           HUB_DEPLOY_PASSWORD: ${{ secrets.HUB_DEPLOY_PASSWORD }}
         run: |
-          TAGS=$(git ls-remote --tags https://github.com/consulo/consulo "refs/tags/consulo#$BUILD" "refs/tags/consulo#$BUILD^{}")
-          # annotated tag - prefer peeled commit
-          SHA=$(echo "$TAGS" | grep '\^{}$' | cut -f1)
-          SHA=${SHA:-$(echo "$TAGS" | head -n 1 | cut -f1)}
-          printf '{"repoUrl":"https://github.com/consulo/consulo","commitSha1":"%s"}' "$SHA" > "$RUNNER_TEMP/github.json"
+          for f in "$TAR_FILE" "$DMG_FILE"; do
+            echo "Uploading $f"
+            curl -fsS --max-time 1800 -u "$HUB_DEPLOY_USER:$HUB_DEPLOY_PASSWORD" \
+              -F "file=@out/$f" \
+              "$HUB_SESSION_URL/signUpload?uuid=$SESSION"
+            echo
+          done
 
-          curl -fsS --max-time 1800 -u "$HUB_DEPLOY_USER:$HUB_DEPLOY_PASSWORD" \
-            -F "file=@out/$DMG_FILE;type=application/x-apple-diskimage" \
-            -F "github=@$RUNNER_TEMP/github.json;type=application/json" \
-            "$HUB_DEPLOY_URL?platformVersion=$BUILD"
+      # hub marks session failed - jenkins stops waiting, fails the build and reports it
+      - name: Report failure to hub session
+        if: failure() && env.SESSION != ''
+        env:
+          HUB_DEPLOY_USER: ${{ secrets.HUB_DEPLOY_USER }}
+          HUB_DEPLOY_PASSWORD: ${{ secrets.HUB_DEPLOY_PASSWORD }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          curl -fsS --retry 3 -u "$HUB_DEPLOY_USER:$HUB_DEPLOY_PASSWORD" \
+            --data-urlencode "uuid=$SESSION" \
+            --data-urlencode "message=macOS signing failed for $VARIANT: $RUN_URL" \
+            "$HUB_SESSION_URL/signFailed"
 
       - name: Cleanup
         if: always()

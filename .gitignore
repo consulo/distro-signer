@@ -6,3 +6,6 @@
 *.p12
 *.p8
 *.b64
+
+# project settings
+.consulo/
