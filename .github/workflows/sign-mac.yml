@@ -13,20 +13,14 @@ on:
   workflow_dispatch:
 
 jobs:
+  # both variants are signed on one runner - macos runners are scarce and often queue for a long time,
+  # so two of them (one per variant) are harder to get than one doing the work sequentially
   mac:
     runs-on: macos-latest
-    # notarization with retries can take long time
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [ mac64, macA64 ]
+    # two variants, notarization with retries can take long time for each
+    timeout-minutes: 350
     env:
-      VARIANT: ${{ matrix.variant }}
-      # hub cuts last extension for id: consulo.dist.macA64.dmg.dmg -> consulo.dist.macA64.dmg
-      DMG_FILE: consulo.dist.${{ matrix.variant }}.dmg.dmg
-      # signed app, replaces unsigned consulo.dist.<variant>.raw of session
-      TAR_FILE: consulo.dist.${{ matrix.variant }}.tar.gz
+      VARIANTS: mac64 macA64
       HUB_SESSION_URL: ${{ vars.HUB_SESSION_URL || 'https://api.consulo.io/repository/platform/deploy/session' }}
     steps:
       - uses: actions/checkout@v7
@@ -96,50 +90,75 @@ jobs:
           echo "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$RUNNER_TEMP/notary.p8"
           echo "NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
 
-      - name: Download unsigned build
+      - name: Sign variants
         env:
           HUB_DEPLOY_USER: ${{ secrets.HUB_DEPLOY_USER }}
           HUB_DEPLOY_PASSWORD: ${{ secrets.HUB_DEPLOY_PASSWORD }}
-        run: |
-          if [ -n "$SESSION" ]; then
-            curl -fsSL --retry 3 --max-time 1800 -u "$HUB_DEPLOY_USER:$HUB_DEPLOY_PASSWORD" -o "$RUNNER_TEMP/unsigned.tar.gz" \
-              "$HUB_SESSION_URL/signDownload?uuid=$SESSION&id=consulo.dist.$VARIANT.raw"
-          else
-            curl -fL --retry 3 -o "$RUNNER_TEMP/unsigned.tar.gz" "https://github.com/consulo/consulo/releases/download/consulo%23$BUILD/consulo.dist.${VARIANT}_$BUILD.tar.gz"
-          fi
-
-      # TEMP: codesign treats any file directly in Contents/ as nested code ("code object is not signed at all").
-      # Launcher reads Contents/consulo.properties and Contents/consulo.vmoptions - move them to Resources/
-      # and keep symlinks. Remove after launchers read them from Resources/ (and user home)
-      - name: Relocate Contents files (temporary)
-        run: |
-          DIR="$RUNNER_TEMP/relocate"
-          mkdir -p "$DIR"
-          tar -xzf "$RUNNER_TEMP/unsigned.tar.gz" -C "$DIR"
-          for f in "$DIR"/*.app/Contents/*; do
-            [ -f "$f" ] && [ ! -L "$f" ] || continue
-            name=$(basename "$f")
-            case "$name" in Info.plist|PkgInfo) continue ;; esac
-            resources="$(dirname "$f")/Resources"
-            mkdir -p "$resources"
-            mv "$f" "$resources/$name"
-            ln -s "Resources/$name" "$f"
-            echo "Contents/$name -> Contents/Resources/$name"
-          done
-          (cd "$DIR" && COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/unsigned.tar.gz" *)
-          rm -rf "$DIR"
-
-      - name: Sign, notarize, staple
-        env:
           MAC_SIGN_IDENTITY: ${{ secrets.MAC_SIGN_IDENTITY }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
-        run: ./macos/sign-mac.sh "$RUNNER_TEMP/unsigned.tar.gz" out "$DMG_FILE" "$TAR_FILE"
+        run: |
+          set -euo pipefail
 
+          download() {
+            local variant=$1 target=$2
+            if [ -n "$SESSION" ]; then
+              curl -fsSL --retry 3 --max-time 1800 -u "$HUB_DEPLOY_USER:$HUB_DEPLOY_PASSWORD" -o "$target" \
+                "$HUB_SESSION_URL/signDownload?uuid=$SESSION&id=consulo.dist.$variant.raw"
+            else
+              curl -fL --retry 3 -o "$target" "https://github.com/consulo/consulo/releases/download/consulo%23$BUILD/consulo.dist.${variant}_$BUILD.tar.gz"
+            fi
+          }
+
+          # TEMP: codesign treats any file directly in Contents/ as nested code ("code object is not signed at all").
+          # Launcher reads Contents/consulo.properties and Contents/consulo.vmoptions - move them to Resources/
+          # and keep symlinks. Remove after launchers read them from Resources/ (and user home)
+          relocate() {
+            local archive=$1
+            local dir="$RUNNER_TEMP/relocate"
+            rm -rf "$dir" && mkdir -p "$dir"
+            tar -xzf "$archive" -C "$dir"
+            for f in "$dir"/*.app/Contents/*; do
+              [ -f "$f" ] && [ ! -L "$f" ] || continue
+              name=$(basename "$f")
+              case "$name" in Info.plist|PkgInfo) continue ;; esac
+              resources="$(dirname "$f")/Resources"
+              mkdir -p "$resources"
+              mv "$f" "$resources/$name"
+              ln -s "Resources/$name" "$f"
+              echo "Contents/$name -> Contents/Resources/$name"
+            done
+            (cd "$dir" && COPYFILE_DISABLE=1 tar -czf "$archive" *)
+            rm -rf "$dir"
+          }
+
+          for VARIANT in $VARIANTS; do
+            echo "::group::$VARIANT"
+            # failing variant is reported to hub session, groups are not expanded on failure
+            echo "$VARIANT" > "$RUNNER_TEMP/current-variant"
+
+            UNSIGNED="$RUNNER_TEMP/unsigned.tar.gz"
+            download "$VARIANT" "$UNSIGNED"
+            relocate "$UNSIGNED"
+
+            # hub cuts last extension for id: consulo.dist.macA64.dmg.dmg -> consulo.dist.macA64.dmg
+            # signed app tar replaces unsigned consulo.dist.<variant>.raw of session
+            ./macos/sign-mac.sh "$UNSIGNED" out "consulo.dist.$VARIANT.dmg.dmg" "consulo.dist.$VARIANT.tar.gz"
+
+            # runner disk is tight for two variants
+            rm -f "$UNSIGNED"
+            echo "::endgroup::"
+          done
+
+          rm -f "$RUNNER_TEMP/current-variant"
+
+      # kept also on failure - signed output of an already finished variant helps to debug the failed one
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          name: consulo.dist.${{ matrix.variant }}_${{ env.BUILD }}
+          name: consulo.dist.mac_${{ env.BUILD }}
           path: out/*
+          if-no-files-found: ignore
           retention-days: 7
 
       # hub publishes the whole build when every signed file of the session arrived
@@ -149,12 +168,14 @@ jobs:
           HUB_DEPLOY_USER: ${{ secrets.HUB_DEPLOY_USER }}
           HUB_DEPLOY_PASSWORD: ${{ secrets.HUB_DEPLOY_PASSWORD }}
         run: |
-          for f in "$TAR_FILE" "$DMG_FILE"; do
-            echo "Uploading $f"
-            curl -fsS --max-time 1800 -u "$HUB_DEPLOY_USER:$HUB_DEPLOY_PASSWORD" \
-              -F "file=@out/$f" \
-              "$HUB_SESSION_URL/signUpload?uuid=$SESSION"
-            echo
+          for VARIANT in $VARIANTS; do
+            for f in "consulo.dist.$VARIANT.tar.gz" "consulo.dist.$VARIANT.dmg.dmg"; do
+              echo "Uploading $f"
+              curl -fsS --max-time 1800 -u "$HUB_DEPLOY_USER:$HUB_DEPLOY_PASSWORD" \
+                -F "file=@out/$f" \
+                "$HUB_SESSION_URL/signUpload?uuid=$SESSION"
+              echo
+            done
           done
 
       # hub marks session failed - jenkins stops waiting, fails the build and reports it
@@ -165,6 +186,7 @@ jobs:
           HUB_DEPLOY_PASSWORD: ${{ secrets.HUB_DEPLOY_PASSWORD }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
         run: |
+          VARIANT=$(cat "$RUNNER_TEMP/current-variant" 2>/dev/null || echo "upload")
           curl -fsS --retry 3 -u "$HUB_DEPLOY_USER:$HUB_DEPLOY_PASSWORD" \
             --data-urlencode "uuid=$SESSION" \
             --data-urlencode "message=macOS signing failed for $VARIANT: $RUN_URL" \
