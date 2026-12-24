@@ -16,7 +16,7 @@ jobs:
   # both variants are signed on one runner - macos runners are scarce and often queue for a long time,
   # so two of them (one per variant) are harder to get than one doing the work sequentially
   mac:
-    runs-on: macos-latest
+    runs-on: self-hosted
     # two variants, notarization with retries can take long time for each
     timeout-minutes: 350
     env:
