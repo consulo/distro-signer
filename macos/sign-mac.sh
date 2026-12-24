@@ -7,6 +7,7 @@
 #
 # env:
 #   MAC_SIGN_IDENTITY  - "Developer ID Application: ... (TEAMID)"
+#   MAC_SIGN_KEYCHAIN  - keychain to search identity in, optional. Needed if identity is in several keychains
 #   NOTARY_KEY_PATH    - path to App Store Connect API key (.p8)
 #   NOTARY_KEY_ID      - API key id
 #   NOTARY_ISSUER      - API key issuer id
@@ -43,7 +44,7 @@ is_macho() {
 }
 
 sign() {
-  codesign --force --timestamp --options runtime --sign "$MAC_SIGN_IDENTITY" "$@"
+  codesign --force --timestamp --options runtime ${MAC_SIGN_KEYCHAIN:+--keychain "$MAC_SIGN_KEYCHAIN"} --sign "$MAC_SIGN_IDENTITY" "$@"
 }
 
 sign_file() {
@@ -213,7 +214,7 @@ mkdir -p "$DMG_ROOT"
 ditto "$APP" "$DMG_ROOT/$(basename "$APP")"
 ln -s /Applications "$DMG_ROOT/Applications"
 hdiutil create -volname "Consulo" -srcfolder "$DMG_ROOT" -format UDZO -ov "$OUT_DIR/$DMG_NAME"
-codesign --force --timestamp --sign "$MAC_SIGN_IDENTITY" "$OUT_DIR/$DMG_NAME"
+codesign --force --timestamp ${MAC_SIGN_KEYCHAIN:+--keychain "$MAC_SIGN_KEYCHAIN"} --sign "$MAC_SIGN_IDENTITY" "$OUT_DIR/$DMG_NAME"
 notarize "$OUT_DIR/$DMG_NAME"
 staple "$OUT_DIR/$DMG_NAME"
 

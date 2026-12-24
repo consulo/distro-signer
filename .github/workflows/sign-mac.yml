@@ -71,6 +71,8 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/cert.p12"
+          # self-hosted runner can have same certificate in login keychain - codesign fails with "ambiguous"
+          echo "MAC_SIGN_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
 
           # Developer ID certificates are valid only 1 year
           CERT=$(security find-certificate -c "$MAC_SIGN_IDENTITY" -p "$KEYCHAIN")
